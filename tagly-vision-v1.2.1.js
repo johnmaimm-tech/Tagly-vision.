@@ -1,0 +1,1979 @@
+﻿
+/* ============================================================
+ TAGLY VISION ASSISTANT v1.0 EXPERIMENTAL
+ FREE HYBRID COMPUTER VISION + NEURAL DETECTION + OCR
+
+ Engines:
+ 1. COCO-SSD / TensorFlow.js
+ 2. Tesseract.js OCR
+ 3. Foreground extraction
+ 4. Adaptive grayscale / connected components
+ 5. Multi-engine fusion and duplicate suppression
+
+ Annotation:
+ - Existing boxes excluded.
+ - Manually grouped objects excluded after CAP.
+ - Sequential drawing only.
+ - Manual corrections captured.
+ - No auto-label / auto-submit / auto-skip.
+ ============================================================ */
+
+(function () {
+'use strict';
+
+if (window.TaglyVision) {
+  try {
+    if (window.TaglyVision.setEnabled) window.TaglyVision.setEnabled(true);
+    if (window.TaglyVision.show) window.TaglyVision.show();
+    console.log('[Tagly Vision] Existing assistant re-enabled.');
+    return;
+  } catch(e) {}
+}
+
+var VERSION='1.2.1';
+var STORE_KEY='taglyVisionStoreV1';
+var PANEL_ID='tagly-vision-v1';
+
+var area,sr,cont,overlay,raf,panel,launcher,selector,selectionRect;
+var statusEl,countEl,dotEl;
+var proposals=[];
+var completedBoxes=[];
+var knownMarkerKeys={};
+var examples=[],groups=[],params={};
+
+var busy=false;
+var engineEnabled=true;
+var currentTextMode='objects';
+var lastOCRMode='objects';
+var scanRegion=null;
+var selectingRegion=false;
+var modelsBusy=false;
+var cocoModel=null;
+var ocrWorker=null;
+var ocrReady=false;
+var cocoReady=false;
+var currentImageKey='';
+var currentTask='objects';
+var lastImageSize=null;
+
+var settings={
+  useCOCO:true,
+  useOCR:true,
+  useShapes:true,
+  minCOCOScore:0.30,
+  minOCRConfidence:40,
+  maxCandidates:180,
+  duplicateIoU:0.68,
+  groupCoverage:0.78
+};
+
+var COLORS={
+  bg:'#0b0e14',
+  surface:'#111621',
+  text:'#e8ecf4',
+  muted:'#96a0b4',
+  cyan:'#4dd6ff',
+  green:'#7cff8c',
+  red:'#ff5ca8'
+};
+
+function el(tag,css,txt) {
+  var n=document.createElement(tag);
+  if(css)n.style.cssText=css;
+  if(txt!=null)n.textContent=txt;
+  return n;
+}
+
+function clamp(v,a,b) {
+  return Math.max(a,Math.min(b,v));
+}
+
+function norm(s) {
+  return String(s||'').replace(/\s+/g,' ').trim();
+}
+
+function status(s,err) {
+  if(statusEl)statusEl.textContent=s;
+  if(dotEl)dotEl.style.background=err?COLORS.red:COLORS.cyan;
+}
+
+function save() {
+  try {
+    localStorage.setItem(STORE_KEY,JSON.stringify({
+      examples:examples.slice(-1200),
+      groups:groups.slice(-500),
+      params:params
+    }));
+  } catch(e) {
+    status('Storage full. Export your corrections.',true);
+  }
+}
+
+function load() {
+  try {
+    var d=JSON.parse(localStorage.getItem(STORE_KEY)||'{}');
+    examples=Array.isArray(d.examples)?d.examples:[];
+    groups=Array.isArray(d.groups)?d.groups:[];
+    params=d.params||{};
+  } catch(e) {
+    examples=[];
+    groups=[];
+    params={};
+  }
+}
+
+function findArea() {
+  area=document.querySelector('mjs-marker-area');
+  sr=area&&area.shadowRoot;
+  cont=sr&&sr.querySelector('.canvas-container');
+  return area;
+}
+
+function surface() {
+  if(!area)return null;
+
+  var img=area.targetImage||(sr&&sr.querySelector('img'));
+  var svg=sr&&sr.querySelector('svg');
+
+  var w=(img&&img.naturalWidth)||area.targetWidth||480;
+  var h=(img&&img.naturalHeight)||area.targetHeight||330;
+
+  var rectEl=null;
+
+  if(svg) {
+    var r=svg.getBoundingClientRect();
+    if(r.width>0&&r.height>0)rectEl=svg;
+  }
+
+  if(!rectEl&&cont) {
+    var r2=cont.getBoundingClientRect();
+    if(r2.width>0&&r2.height>0)rectEl=cont;
+  }
+
+  if(!rectEl&&img) {
+    var r3=img.getBoundingClientRect();
+    if(r3.width>0&&r3.height>0)rectEl=img;
+  }
+
+  if(!rectEl)return null;
+
+  return {
+    img:img,
+    svg:svg,
+    rectEl:rectEl,
+    w:w,
+    h:h,
+    target:svg||cont||img
+  };
+}
+
+function geometry() {
+  var s=surface();
+  if(!s)return null;
+
+  var r=s.rectEl.getBoundingClientRect();
+  if(!r.width||!r.height)return null;
+
+  return {
+    left:r.left,
+    top:r.top,
+    width:r.width,
+    height:r.height,
+    sx:r.width/s.w,
+    sy:r.height/s.h,
+    w:s.w,
+    h:s.h,
+    target:s.target
+  };
+}
+
+function getImageData() {
+  var s=surface();
+  if(!s||!s.img)return null;
+
+  try {
+    var c=document.createElement('canvas');
+    c.width=s.w;
+    c.height=s.h;
+
+    var ctx=c.getContext('2d',{willReadFrequently:true});
+    ctx.drawImage(s.img,0,0,s.w,s.h);
+
+    return {
+      canvas:c,
+      ctx:ctx,
+      data:ctx.getImageData(0,0,s.w,s.h).data,
+      w:s.w,
+      h:s.h,
+      img:s.img
+    };
+  } catch(e) {
+    return null;
+  }
+}
+
+function getTaskInfo() {
+  var raw='objects';
+  var hints=[];
+
+  try {
+    if(window.TaglyReader) {
+      var t=window.TaglyReader.getTask();
+      if(t&&t.task) {
+        if(Array.isArray(t.task.typeHints)) hints=t.task.typeHints;
+        if(t.task.instruction) raw=String(t.task.instruction);
+        else if(hints.length) raw=hints.join(' ');
+      }
+    }
+  } catch(e) {}
+
+  var text=(hints.join(' ')+' '+raw).toLowerCase();
+  var asksWords=/\b(words?|whole words?|word[- ]level|each word)\b/.test(text);
+  var asksChars=/\b(letters?|characters?|alphabets?|individual characters?|character[- ]level|digits?|numbers?|numeric|numerals?|alphanumeric)\b/.test(text);
+  var mentionsText=/\b(text|writing|printed|handwritten|letters?|characters?|words?|digits?|numbers?|numeric|numerals?|alphanumeric)\b/.test(text);
+
+  // Numeric-only and mixed text/number tasks must use OCR, not object/shape detection.
+  // OCR character mode returns individual symbols, including letters and digits.
+  var mode=asksWords?'words':((asksChars||mentionsText)?'characters':'objects');
+  return {key:mode,textMode:mode,instruction:raw};
+}
+
+function getType() {
+  return getTaskInfo().key;
+}
+function getScanInput(data) {
+  if(!scanRegion) {
+    return {
+      canvas:data.canvas,data:data.data,w:data.w,h:data.h,
+      offsetX:0,offsetY:0
+    };
+  }
+
+  var x=Math.max(0,Math.floor(scanRegion.x));
+  var y=Math.max(0,Math.floor(scanRegion.y));
+  var right=Math.min(data.w,Math.ceil(scanRegion.x+scanRegion.w));
+  var bottom=Math.min(data.h,Math.ceil(scanRegion.y+scanRegion.h));
+  var w=right-x,h=bottom-y;
+
+  if(w<3||h<3) {
+    throw new Error('Selected scan area is too small.');
+  }
+
+  var c=document.createElement('canvas');
+  c.width=w;c.height=h;
+  var ctx=c.getContext('2d',{willReadFrequently:true});
+  ctx.drawImage(data.canvas,x,y,w,h,0,0,w,h);
+
+  return {
+    canvas:c,
+    data:ctx.getImageData(0,0,w,h).data,
+    w:w,h:h,
+    offsetX:x,offsetY:y
+  };
+}
+
+function imageSignature(d,w,h) {
+  var out='';
+  var samples=[];
+
+  for(var by=0;by<8;by++) {
+    for(var bx=0;bx<8;bx++) {
+      var sum=0,n=0;
+
+      for(var y=Math.floor(by*h/8);
+          y<Math.floor((by+1)*h/8);y++) {
+        for(var x=Math.floor(bx*w/8);
+            x<Math.floor((bx+1)*w/8);x++) {
+          var p=(y*w+x)*4;
+          sum+=d[p]+d[p+1]+d[p+2];
+          n+=3;
+        }
+      }
+
+      var v=n?sum/n:0;
+      samples.push(Math.round(v/8));
+      out+=v>382?'1':'0';
+    }
+  }
+
+  return w+'x'+h+':'+out+':'+samples.join(',');
+}
+
+function iou(a,b) {
+  if(!a||!b)return 0;
+
+  var x=Math.max(a.x,b.x);
+  var y=Math.max(a.y,b.y);
+
+  var w=Math.max(0,Math.min(a.x+a.w,b.x+b.w)-x);
+  var h=Math.max(0,Math.min(a.y+a.h,b.y+b.h)-y);
+
+  var inter=w*h;
+  var union=a.w*a.h+b.w*b.h-inter;
+
+  return union>0?inter/union:0;
+}
+
+function coverage(a,b) {
+  if(!a||!b)return 0;
+
+  var x=Math.max(a.x,b.x);
+  var y=Math.max(a.y,b.y);
+
+  var w=Math.max(0,Math.min(a.x+a.w,b.x+b.w)-x);
+  var h=Math.max(0,Math.min(a.y+a.h,b.y+b.h)-y);
+
+  return a.w*a.h>0?(w*h)/(a.w*a.h):0;
+}
+
+function validBox(b) {
+  return !!(
+    b&&
+    Number.isFinite(b.x)&&
+    Number.isFinite(b.y)&&
+    Number.isFinite(b.w)&&
+    Number.isFinite(b.h)&&
+    b.w>=2&&b.h>=2
+  );
+}
+
+function copyBox(b) {
+  return {x:b.x,y:b.y,w:b.w,h:b.h};
+}
+
+function markerBox(m) {
+  if(!m)return null;
+
+  if(typeof m.left==='number') {
+    return {
+      x:m.left,y:m.top,w:m.width,h:m.height
+    };
+  }
+
+  if(typeof m.x==='number'&&typeof m.w==='number') {
+    return {x:m.x,y:m.y,w:m.w,h:m.h};
+  }
+
+  if(m.position&&m.size) {
+    return {
+      x:m.position.x,
+      y:m.position.y,
+      w:m.size.width,
+      h:m.size.height
+    };
+  }
+
+  if(m.state)return markerBox(m.state);
+
+  return null;
+}
+
+function getMarkers() {
+  try {
+    var s=area&&area.getState&&area.getState();
+    return s&&s.markers||[];
+  } catch(e) {
+    return [];
+  }
+}
+
+function markerSnapshot() {
+  return getMarkers().map(markerBox).filter(validBox);
+}
+
+function markerKey(b) {
+  if(!validBox(b))return '';
+
+  return [
+    Math.round(b.x*10),
+    Math.round(b.y*10),
+    Math.round(b.w*10),
+    Math.round(b.h*10)
+  ].join(':');
+}
+
+function rememberMarker(b) {
+  var k=markerKey(b);
+  if(k)knownMarkerKeys[k]=true;
+}
+
+function annotationCovers(a,b) {
+  return (
+    coverage(b,a)>=settings.groupCoverage||
+    iou(a,b)>=0.55
+  );
+}
+
+function isAlreadyAnnotated(b) {
+  return completedBoxes.some(function(a) {
+    return annotationCovers(a,b);
+  });
+}
+
+/* ============================================================
+   LIBRARY LOADING
+   ============================================================ */
+
+function loadScript(url) {
+  return new Promise(function(resolve,reject) {
+    var existing=Array.from(document.scripts).find(function(s) {
+      return s.src===url;
+    });
+
+    if(existing) {
+      if(existing.dataset.taglyLoaded==='yes') {
+        resolve();
+      } else {
+        existing.addEventListener('load',function(){resolve();},{once:true});
+        existing.addEventListener('error',reject,{once:true});
+      }
+      return;
+    }
+
+    var s=document.createElement('script');
+    s.src=url;
+    s.async=true;
+
+    s.onload=function() {
+      s.dataset.taglyLoaded='yes';
+      resolve();
+    };
+
+    s.onerror=function() {
+      reject(new Error('Could not load '+url));
+    };
+
+    document.head.appendChild(s);
+  });
+}
+
+async function loadCOCO() {
+  if(cocoModel)return cocoModel;
+
+  if(modelsBusy) {
+    while(modelsBusy&&!cocoModel) {
+      await new Promise(function(r){setTimeout(r,250);});
+    }
+    if(cocoModel)return cocoModel;
+  }
+
+  modelsBusy=true;
+
+  try {
+    if(!window.tf) {
+      await loadScript(
+        'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js'
+      );
+    }
+
+    if(!window.cocoSsd) {
+      await loadScript(
+        'https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.2/dist/coco-ssd.min.js'
+      );
+    }
+
+    if(!window.tf||!window.cocoSsd) {
+      throw new Error('TensorFlow or COCO-SSD unavailable');
+    }
+
+    try {
+      await tf.ready();
+    } catch(e) {}
+
+    cocoModel=await cocoSsd.load({
+      base:'lite_mobilenet_v2'
+    });
+
+    cocoReady=true;
+    return cocoModel;
+
+  } finally {
+    modelsBusy=false;
+  }
+}
+
+async function loadOCR() {
+  if(ocrWorker)return ocrWorker;
+
+  if(!window.Tesseract) {
+    await loadScript(
+      'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js'
+    );
+  }
+
+  if(!window.Tesseract) {
+    throw new Error('Tesseract.js unavailable');
+  }
+
+  ocrWorker=await Tesseract.createWorker('eng');
+  ocrReady=true;
+
+  return ocrWorker;
+}
+
+/* ============================================================
+   CLASSICAL COMPUTER VISION
+   ============================================================ */
+
+function median(a) {
+  if(!a.length)return 0;
+  a.sort(function(x,y){return x-y;});
+  return a[a.length>>1];
+}
+
+function classicalDetect(d,w,h) {
+  var bg=[];
+
+  for(var x=0;x<w;x++) {
+    var p=x*4;
+    bg.push([d[p],d[p+1],d[p+2]]);
+
+    p=((h-1)*w+x)*4;
+    bg.push([d[p],d[p+1],d[p+2]]);
+  }
+
+  for(var y=0;y<h;y++) {
+    var p=y*w*4;
+    bg.push([d[p],d[p+1],d[p+2]]);
+
+    p=(y*w+w-1)*4;
+    bg.push([d[p],d[p+1],d[p+2]]);
+  }
+
+  var br=median(bg.map(function(v){return v[0];}));
+  var bgc=median(bg.map(function(v){return v[1];}));
+  var bb=median(bg.map(function(v){return v[2];}));
+
+  var gray=new Uint8Array(w*h);
+  var mask=new Uint8Array(w*h);
+  var count=0;
+
+  for(var i=0;i<w*h;i++) {
+    var r=d[i*4],g=d[i*4+1],b=d[i*4+2];
+
+    gray[i]=Math.round(r*.299+g*.587+b*.114);
+
+    var diff=
+      Math.abs(r-br)+
+      Math.abs(g-bgc)+
+      Math.abs(b-bb);
+
+    if(diff>60) {
+      mask[i]=1;
+      count++;
+    }
+  }
+
+  if(count/(w*h)>.65||count/(w*h)<.0005) {
+    var hist=new Array(256).fill(0);
+
+    for(i=0;i<w*h;i++)hist[gray[i]]++;
+
+    var total=w*h,sum=0;
+
+    for(i=0;i<256;i++)sum+=i*hist[i];
+
+    var sb=0,wb=0,best=-1,th=127;
+
+    for(i=0;i<256;i++) {
+      wb+=hist[i];
+      if(!wb)continue;
+
+      var wf=total-wb;
+      if(!wf)break;
+
+      sb+=i*hist[i];
+
+      var v1=sb/wb;
+      var v2=(sum-sb)/wf;
+      var score=wb*wf*(v1-v2)*(v1-v2);
+
+      if(score>best) {
+        best=score;
+        th=i;
+      }
+    }
+
+    var dark=0;
+
+    for(i=0;i<w*h;i++) {
+      if(gray[i]<th)dark++;
+    }
+
+    var useDark=dark<total/2;
+    mask=new Uint8Array(w*h);
+
+    for(i=0;i<w*h;i++) {
+      mask[i]=useDark
+        ?(gray[i]<th?1:0)
+        :(gray[i]>th?1:0);
+    }
+  }
+
+  var seen=new Uint8Array(w*h);
+  var boxes=[];
+  var minArea=Math.max(5,w*h*.0007);
+
+  for(i=0;i<w*h;i++) {
+    if(!mask[i]||seen[i])continue;
+
+    var stack=[i];
+    seen[i]=1;
+
+    var x0=w,y0=h,x1=0,y1=0,n=0;
+
+    while(stack.length) {
+      var p=stack.pop();
+      var px=p%w;
+      var py=(p/w)|0;
+
+      n++;
+
+      if(px<x0)x0=px;
+      if(px>x1)x1=px;
+      if(py<y0)y0=py;
+      if(py>y1)y1=py;
+
+      var ns=[p-1,p+1,p-w,p+w];
+
+      for(var k=0;k<4;k++) {
+        var q=ns[k];
+
+        if(q<0||q>=w*h)continue;
+        if(Math.abs((q%w)-px)>1)continue;
+
+        if(mask[q]&&!seen[q]) {
+          seen[q]=1;
+          stack.push(q);
+        }
+      }
+    }
+
+    if(n>=minArea&&x1-x0>=2&&y1-y0>=2) {
+      boxes.push({
+        x:x0,y:y0,
+        w:x1-x0+1,
+        h:y1-y0+1,
+        score:0.48,
+        source:'shape',
+        label:'region'
+      });
+    }
+  }
+
+  boxes.sort(function(a,b){return b.w*b.h-a.w*a.h;});
+
+  return boxes.slice(0,settings.maxCandidates);
+}
+
+/* ============================================================
+   NEURAL OBJECT DETECTION
+   ============================================================ */
+
+async function neuralDetect(img,w,h) {
+  var model=await loadCOCO();
+
+  var predictions=await model.detect(
+    img,
+    100,
+    settings.minCOCOScore
+  );
+
+  return predictions.map(function(p) {
+    return {
+      x:p.bbox[0],
+      y:p.bbox[1],
+      w:p.bbox[2],
+      h:p.bbox[3],
+      score:p.score,
+      label:p.class,
+      source:'COCO'
+    };
+  }).filter(validBox);
+}
+
+/* ============================================================
+   OCR CHARACTER / WORD DETECTION
+   Character mode is the default for text tasks. Word mode is
+   selected only when the task instruction explicitly requests it.
+   ============================================================ */
+
+async function textDetect(canvas,mode) {
+  var worker=await loadOCR();
+  var result=await worker.recognize(canvas,{}, {blocks:true});
+  var data=result&&result.data||{};
+  var out=[];
+  var words=data.words||[];
+
+  function addSymbol(symbol) {
+    var b=symbol&&symbol.bbox;
+    var confidence=Number(symbol&&symbol.confidence);
+    if(!b||!Number.isFinite(confidence))return;
+    if(confidence<settings.minOCRConfidence)return;
+
+    var label=norm(symbol.text||symbol.symbol||'');
+    if(!label)return;
+
+    var box={
+      x:b.x0,y:b.y0,w:b.x1-b.x0,h:b.y1-b.y0,
+      score:confidence/100,label:label,source:'OCR-CHAR'
+    };
+    if(validBox(box))out.push(box);
+  }
+
+  if(mode==='words') {
+    words.forEach(function(word) {
+      var b=word&&word.bbox;
+      var confidence=Number(word&&word.confidence)||0;
+      if(!b||confidence<settings.minOCRConfidence)return;
+      var box={
+        x:b.x0,y:b.y0,w:b.x1-b.x0,h:b.y1-b.y0,
+        score:confidence/100,label:word.text||'word',source:'OCR-WORD'
+      };
+      if(validBox(box))out.push(box);
+    });
+    return out;
+  }
+
+  (data.blocks||[]).forEach(function(block) {
+    (block.paragraphs||[]).forEach(function(paragraph) {
+      (paragraph.lines||[]).forEach(function(line) {
+        (line.words||[]).forEach(function(word) {
+          (word.symbols||[]).forEach(addSymbol);
+        });
+      });
+    });
+  });
+
+  if(!out.length) {
+    words.forEach(function(word) {
+      (word.symbols||[]).forEach(addSymbol);
+    });
+  }
+
+  // Never silently substitute whole-word rectangles in character mode.
+  return out;
+}
+/* ============================================================
+   DETECTION FUSION
+   ============================================================ */
+
+function fuseCandidates(input) {
+  var sorted=input.filter(validBox).sort(function(a,b) {
+    return (b.score||0)-(a.score||0);
+  });
+
+  var fused=[];
+
+  sorted.forEach(function(b) {
+    var duplicate=null;
+
+    for(var i=0;i<fused.length;i++) {
+      var a=fused[i];
+
+      var charPair=String(a.source||'').indexOf('OCR-CHAR')===0 &&
+        String(b.source||'').indexOf('OCR-CHAR')===0;
+      if(!charPair && iou(a,b)>=settings.duplicateIoU) {
+        duplicate=a;
+        break;
+      }
+    }
+
+    if(duplicate) {
+      duplicate.sources=duplicate.sources||[duplicate.source];
+
+      if(duplicate.sources.indexOf(b.source)<0) {
+        duplicate.sources.push(b.source);
+      }
+
+      duplicate.score=Math.max(
+        duplicate.score||0,
+        b.score||0
+      );
+
+      if(
+        b.source==='COCO'&&
+        (!duplicate.label||duplicate.label==='region')
+      ) {
+        duplicate.label=b.label;
+      }
+
+    } else {
+      var c=copyBox(b);
+
+      c.score=b.score||0.4;
+      c.label=b.label||'object';
+      c.source=b.source||'unknown';
+      c.sources=[c.source];
+
+      fused.push(c);
+    }
+  });
+
+  fused.sort(function(a,b) {
+    return a.y-b.y||a.x-b.x;
+  });
+
+  return fused.slice(0,settings.maxCandidates);
+}
+
+function applyLearned(boxes,type) {
+  var m=params[type];
+
+  if(!m||(m.samples||0)<3)return boxes;
+
+  var l=clamp(m.l||0,-.06,.06);
+  var t=clamp(m.t||0,-.06,.06);
+  var r=clamp(m.r||0,-.06,.06);
+  var b=clamp(m.b||0,-.06,.06);
+
+  return boxes.map(function(p) {
+    return Object.assign({},p,{
+      x:p.x+l*p.w,
+      y:p.y+t*p.h,
+      w:Math.max(2,p.w*(1-l-r)),
+      h:Math.max(2,p.h*(1-t-b))
+    });
+  });
+}
+
+/* ============================================================
+   SCAN
+   ============================================================ */
+
+async function scan() {
+  if(!engineEnabled){status('Assistant is OFF. Press TAGLY ON.');return;}
+  if(busy)return;
+
+  if(!findArea()) {
+    status('Tagly annotation area not found.',true);
+    return;
+  }
+
+  var data=getImageData();
+
+  if(!data) {
+    status('Cannot read image pixels. Image access failed.',true);
+    return;
+  }
+
+  busy=true;
+  proposals=[];
+  var taskInfo=getTaskInfo();
+  currentTask=taskInfo.key;
+  currentTextMode=taskInfo.textMode;
+
+  var sig=imageSignature(data.data,data.w,data.h);
+  if(scanRegion&&scanRegion.imageKey&&scanRegion.imageKey!==sig) {
+    scanRegion=null;
+    status('New image detected. Previous scan area cleared; scanning the full image.');
+  }
+
+  var scanInput;
+  try {
+    scanInput=getScanInput(data);
+  } catch(e) {
+    busy=false;
+    status(e.message||'Invalid scan area.',true);
+    return;
+  }
+
+  currentImageKey=sig;
+  lastImageSize={w:data.w,h:data.h};
+
+  completedBoxes=markerSnapshot().map(copyBox);
+  knownMarkerKeys={};
+
+  completedBoxes.forEach(rememberMarker);
+
+  var all=[];
+  var reports=[];
+  var errors=[];
+
+  status('Running foreground and shape detection...');
+
+  try {
+    if(settings.useShapes && currentTextMode==='objects') {
+      var shapes=classicalDetect(
+        scanInput.data,scanInput.w,scanInput.h
+      );
+
+      all=all.concat(shapes);
+      reports.push('Shapes '+shapes.length);
+    }
+
+    render();
+  } catch(e) {
+    errors.push('Shape: '+e.message);
+  }
+
+  if(settings.useCOCO && currentTextMode==='objects') {
+    try {
+      status('Loading/running COCO-SSD neural detector...');
+
+      var ai=await neuralDetect(
+        scanInput.canvas,scanInput.w,scanInput.h
+      );
+
+      all=all.concat(ai);
+      reports.push('COCO '+ai.length);
+    } catch(e) {
+      errors.push('COCO: '+e.message);
+    }
+  }
+
+  if(settings.useOCR && currentTextMode!=='objects') {
+    try {
+      status('Running OCR text detection...');
+
+      var textBoxes=await textDetect(scanInput.canvas,currentTextMode);
+
+      all=all.concat(textBoxes);
+      lastOCRMode=currentTextMode;
+      reports.push('OCR '+currentTextMode+' '+textBoxes.length);
+      if(currentTextMode==='characters'&&!textBoxes.length) {
+        reports.push('No character symbols returned (no word-box fallback)');
+      }
+    } catch(e) {
+      errors.push('OCR: '+e.message);
+    }
+  }
+
+  var merged=fuseCandidates(all);
+  if(scanInput.offsetX||scanInput.offsetY) {
+    merged.forEach(function(p) {
+      p.x+=scanInput.offsetX;
+      p.y+=scanInput.offsetY;
+    });
+  }
+  if(currentTextMode==='characters') {
+    merged=merged.filter(function(p) {
+      return String(p.source||'').indexOf('OCR-CHAR')===0;
+    });
+  } else if(currentTextMode==='words') {
+    merged=merged.filter(function(p) {
+      return String(p.source||'').indexOf('OCR-WORD')===0;
+    });
+  }
+  merged=applyLearned(merged,currentTask);
+
+  var skipped=0;
+
+  proposals=merged.filter(function(p) {
+    if(isAlreadyAnnotated(p)) {
+      skipped++;
+      return false;
+    }
+    p.done=false;
+    return true;
+  });
+
+  busy=false;
+
+  if(!engineEnabled)return;
+  ensureOverlay();
+  render();
+
+  var message=
+    'Found '+proposals.length+
+    ' candidates. '+reports.join(' / ')+
+    '. Excluded '+skipped+' existing annotations.';
+
+  if(errors.length) {
+    message+=' Some engines unavailable: '+errors.join(' | ');
+  }
+
+  status(message,errors.length>0);
+}
+
+/* ============================================================
+   TAGLY DRAWING
+   ============================================================ */
+
+function findAdd() {
+  var els=document.querySelectorAll(
+    'button,[role="button"],.v-btn,i,span'
+  );
+
+  for(var i=0;i<els.length;i++) {
+    var e=els[i];
+    var t=norm(e.textContent).toLowerCase();
+
+    var tip=(
+      (e.getAttribute('aria-label')||'')+' '+
+      (e.getAttribute('title')||'')
+    ).toLowerCase();
+
+    if(
+      t==='add'||
+      t==='add_box'||
+      /add box|add marker|draw box/.test(tip)
+    ) {
+      return e.closest('button,[role="button"],.v-btn')||e;
+    }
+  }
+
+  return null;
+}
+
+function arm() {
+  var b=findAdd();
+
+  if(!b) {
+    status('Could not find Add. Press B manually.',true);
+    return false;
+  }
+
+  try {
+    b.click();
+    return true;
+  } catch(e) {
+    status('Could not activate Add.',true);
+    return false;
+  }
+}
+
+function mouse(target,type,x,y,buttons) {
+  target.dispatchEvent(new MouseEvent(type,{
+    bubbles:true,
+    cancelable:true,
+    composed:true,
+    view:window,
+    clientX:x,
+    clientY:y,
+    button:0,
+    buttons:buttons
+  }));
+}
+
+function pointer(target,type,x,y,buttons) {
+  try {
+    target.dispatchEvent(new PointerEvent(type,{
+      bubbles:true,
+      cancelable:true,
+      composed:true,
+      view:window,
+      clientX:x,
+      clientY:y,
+      pointerId:1,
+      pointerType:'mouse',
+      isPrimary:true,
+      button:0,
+      buttons:buttons,
+      pressure:buttons?0.5:0
+    }));
+  } catch(e) {}
+}
+
+function dispatch(target,type,x,y,buttons) {
+  pointer(target,type,x,y,buttons);
+
+  var map={
+    pointerover:'mouseover',
+    pointerdown:'mousedown',
+    pointermove:'mousemove',
+    pointerup:'mouseup'
+  };
+
+  if(map[type])mouse(target,map[type],x,y,buttons);
+}
+
+function drawBox(box) {
+  return new Promise(function(resolve) {
+    var g=geometry();
+
+    if(!g) {
+      resolve(false);
+      return;
+    }
+
+    var x1=g.left+box.x*g.sx;
+    var y1=g.top+box.y*g.sy;
+    var x2=g.left+(box.x+box.w)*g.sx;
+    var y2=g.top+(box.y+box.h)*g.sy;
+
+    var target=g.target;
+
+    function move(x,y,b) {
+      dispatch(target,'pointermove',x,y,b);
+      mouse(document,'mousemove',x,y,b);
+      mouse(window,'mousemove',x,y,b);
+    }
+
+    function down(x,y) {
+      dispatch(target,'pointerover',x,y,0);
+      dispatch(target,'pointerdown',x,y,1);
+      mouse(document,'mousedown',x,y,1);
+      mouse(window,'mousedown',x,y,1);
+    }
+
+    function up(x,y) {
+      dispatch(target,'pointerup',x,y,0);
+      mouse(document,'mouseup',x,y,0);
+      mouse(window,'mouseup',x,y,0);
+    }
+
+    var steps=12,i=0;
+
+    move(x1,y1,0);
+
+    setTimeout(function() {
+      down(x1,y1);
+
+      function next() {
+        i++;
+        var f=i/steps;
+
+        move(
+          x1+(x2-x1)*f,
+          y1+(y2-y1)*f,
+          1
+        );
+
+        if(i<steps) {
+          setTimeout(next,18);
+        } else {
+          setTimeout(function() {
+            up(x2,y2);
+            setTimeout(function(){resolve(true);},250);
+          },40);
+        }
+      }
+
+      setTimeout(next,40);
+    },50);
+  });
+}
+
+function nextIndex() {
+  for(var i=0;i<proposals.length;i++) {
+    if(!proposals[i].done)return i;
+  }
+  return -1;
+}
+
+function countDone() {
+  return proposals.filter(function(p){return p.done;}).length;
+}
+
+function drawNext() {
+  if(!engineEnabled){status('Assistant is OFF. Press TAGLY ON.');return;}
+  if(busy)return;
+
+  if(!proposals.length) {
+    status('Press SCAN first.',true);
+    return;
+  }
+
+  var index=nextIndex();
+
+  if(index<0) {
+    status('All candidates completed. Review and capture corrections.');
+    return;
+  }
+
+  if(!findArea()) {
+    status('Tagly area missing.',true);
+    return;
+  }
+
+  busy=true;
+
+  var before=markerSnapshot();
+  var beforeKeys={};
+
+  before.forEach(function(b) {
+    beforeKeys[markerKey(b)]=true;
+  });
+
+  status(
+    'Drawing candidate '+(index+1)+' of '+proposals.length+'...'
+  );
+
+  if(!arm()) {
+    busy=false;
+    return;
+  }
+
+  setTimeout(function() {
+    drawBox(proposals[index]).then(function(sent) {
+      setTimeout(function() {
+        var after=markerSnapshot();
+
+        var added=after.filter(function(b) {
+          return !beforeKeys[markerKey(b)];
+        });
+
+        busy=false;
+
+        if(sent&&added.length) {
+          proposals[index].done=true;
+
+          added.forEach(function(b) {
+            rememberMarker(b);
+            completedBoxes.push(copyBox(b));
+          });
+
+          completedBoxes.push(copyBox(proposals[index]));
+
+          status(
+            'Candidate drawn. Adjust and label it, then NEXT. '+
+            'Use CAP after corrections or manual grouping.'
+          );
+        } else {
+          status(
+            'No new Tagly marker confirmed. Inspect the drawing.',
+            true
+          );
+        }
+
+        render();
+      },350);
+    });
+  },250);
+}
+
+/* ============================================================
+   CAPTURE MANUAL BOXES AND GROUPING
+   ============================================================ */
+
+function boxDifference(a,b) {
+  return Math.max(
+    Math.abs(a.x-b.x),
+    Math.abs(a.y-b.y),
+    Math.abs(a.x+a.w-b.x-b.w),
+    Math.abs(a.y+a.h-b.y-b.h)
+  );
+}
+
+function capture() {
+  if(!engineEnabled){status('Assistant is OFF. Press TAGLY ON.');return;}
+  if(!findArea()) {
+    status('No Tagly area.',true);
+    return;
+  }
+
+  if(!proposals.length) {
+    status('SCAN first.',true);
+    return;
+  }
+
+  var markers=markerSnapshot();
+
+  if(!markers.length) {
+    status('No markers to capture.',true);
+    return;
+  }
+
+  var g=geometry();
+  var added=0;
+  var grouped=0;
+  var newlyCompleted=0;
+  var unchanged=0;
+  var unmatched=0;
+
+  markers.forEach(function(c) {
+    var key=markerKey(c);
+
+    if(!key||knownMarkerKeys[key]) {
+      unchanged++;
+      return;
+    }
+
+    knownMarkerKeys[key]=true;
+
+    var covered=[];
+
+    proposals.forEach(function(p,index) {
+      if(annotationCovers(c,p))covered.push(index);
+    });
+
+    if(!covered.length) {
+      var best=-1,score=0;
+
+      proposals.forEach(function(p,index) {
+        var s=iou(c,p);
+
+        if(s>score) {
+          score=s;
+          best=index;
+        }
+      });
+
+      if(best>=0&&score>=0.18)covered.push(best);
+    }
+
+    completedBoxes.push(copyBox(c));
+
+    if(!covered.length) {
+      unmatched++;
+      return;
+    }
+
+    covered.forEach(function(index) {
+      if(!proposals[index].done) {
+        proposals[index].done=true;
+        newlyCompleted++;
+      }
+    });
+
+    if(covered.length>1) {
+      grouped++;
+
+      groups.push({
+        imageKey:currentImageKey,
+        corrected:copyBox(c),
+        covered:covered.length,
+        type:currentTask,
+        width:g?g.w:0,
+        height:g?g.h:0,
+        time:Date.now()
+      });
+
+      added++;
+      return;
+    }
+
+    var original=proposals[covered[0]];
+
+    if(boxDifference(original,c)>=0.75) {
+      examples.push({
+        imageKey:currentImageKey,
+        proposed:copyBox(original),
+        corrected:copyBox(c),
+        type:currentTask,
+        width:g?g.w:0,
+        height:g?g.h:0,
+        time:Date.now()
+      });
+
+      added++;
+    } else {
+      unchanged++;
+    }
+  });
+
+  save();
+  render();
+
+  status(
+    'CAP: '+added+' records; '+grouped+
+    ' manual groups; '+newlyCompleted+
+    ' candidates completed; '+unchanged+
+    ' unchanged; '+unmatched+' unmatched. '+
+    'Remaining '+(proposals.length-countDone())+'.'
+  );
+}
+
+/* ============================================================
+   LEARNING
+   ============================================================ */
+
+function learn() {
+  if(!examples.length) {
+    status('No corrections captured yet.',true);
+    return;
+  }
+
+  var byType={};
+
+  examples.forEach(function(e) {
+    (byType[e.type]=byType[e.type]||[]).push(e);
+  });
+
+  var report=[];
+
+  Object.keys(byType).forEach(function(type) {
+    var a=byType[type];
+    var L=[],T=[],R=[],B=[];
+
+    a.forEach(function(e) {
+      var p=e.proposed,c=e.corrected;
+
+      if(!p||!c||!p.w||!p.h)return;
+
+      var l=(c.x-p.x)/p.w;
+      var t=(c.y-p.y)/p.h;
+      var r=(p.x+p.w-c.x-c.w)/p.w;
+      var b=(p.y+p.h-c.y-c.h)/p.h;
+
+      if(
+        Math.abs(l)>.35||
+        Math.abs(t)>.35||
+        Math.abs(r)>.35||
+        Math.abs(b)>.35
+      )return;
+
+      L.push(l);
+      T.push(t);
+      R.push(r);
+      B.push(b);
+    });
+
+    function med(v) {
+      if(!v.length)return 0;
+      v.sort(function(a,b){return a-b;});
+      var m=Math.floor(v.length/2);
+      return v.length%2?v[m]:(v[m-1]+v[m])/2;
+    }
+
+    if(L.length) {
+      params[type]={
+        l:med(L),
+        t:med(T),
+        r:med(R),
+        b:med(B),
+        samples:L.length
+      };
+
+      report.push(type+' '+L.length);
+    }
+  });
+
+  save();
+
+  status(
+    report.length
+      ?'Learned conservative boundary corrections: '+report.join(', ')+
+       '. Three or more examples required for use.'
+      :'No usable examples.'
+  );
+}
+
+/* ============================================================
+   EXPORT
+   ============================================================ */
+
+function exportData() {
+  if(!examples.length&&!groups.length) {
+    status('Nothing to export.',true);
+    return;
+  }
+
+  var lines=[];
+
+  examples.forEach(function(e) {
+    lines.push(JSON.stringify({kind:'correction',data:e}));
+  });
+
+  groups.forEach(function(e) {
+    lines.push(JSON.stringify({kind:'group',data:e}));
+  });
+
+  var blob=new Blob(
+    [lines.join('\n')],
+    {type:'application/x-ndjson'}
+  );
+
+  var url=URL.createObjectURL(blob);
+  var a=document.createElement('a');
+
+  a.href=url;
+  a.download='tagly-vision-training-data.jsonl';
+
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+
+  setTimeout(function() {
+    URL.revokeObjectURL(url);
+  },1500);
+
+  status(
+    'Exported '+examples.length+
+    ' corrections and '+groups.length+' groups.'
+  );
+}
+
+/* ============================================================
+   ENGINE CONTROLS
+   ============================================================ */
+
+function toggleEngine(name) {
+  settings[name]=!settings[name];
+
+  status(
+    name+' '+(settings[name]?'enabled':'disabled')+
+    '. Press SCAN to use the new settings.'
+  );
+
+  render();
+}
+
+function engineStatus() {
+  return {
+    COCO: cocoReady?'loaded':'not loaded',
+    OCR: ocrReady?'loaded':'not loaded',
+    shapes:settings.useShapes?'enabled':'disabled'
+  };
+}
+
+/* ============================================================
+   DIAGNOSTICS
+   ============================================================ */
+
+function recon() {
+  findArea();
+
+  var s=surface();
+  var g=geometry();
+  var state=null;
+
+  try {
+    state=area&&area.getState&&area.getState();
+  } catch(e) {}
+
+  return {
+    version:VERSION,
+    areaFound:!!area,
+    state:state,
+    image:s?{
+      width:s.w,
+      height:s.h
+    }:null,
+    geometry:g?{
+      left:g.left,
+      top:g.top,
+      width:g.width,
+      height:g.height,
+      sx:g.sx,
+      sy:g.sy
+    }:null,
+    engines:engineStatus(),
+    settings:settings,
+    candidates:proposals.length,
+    completed:countDone(),
+    remaining:proposals.length-countDone(),
+    existingAnnotations:completedBoxes.length,
+    corrections:examples.length,
+    groups:groups.length,
+    learned:params,
+    taskMode:currentTask,
+    textMode:currentTextMode,
+    lastOCRMode:lastOCRMode,
+    enabled:engineEnabled,
+    scanRegion:scanRegion?Object.assign({},scanRegion):'full image'
+  };
+}
+
+/* ============================================================
+   VISUAL OVERLAY
+   ============================================================ */
+
+function ensureOverlay() {
+  if(overlay)return;
+
+  overlay=el(
+    'canvas',
+    'position:fixed;pointer-events:none;z-index:2147482999;'
+  );
+
+  document.body.appendChild(overlay);
+  loop();
+}
+
+function loop() {
+  if(!overlay || !engineEnabled)return;
+
+  var g=geometry();
+
+  if(g) {
+    overlay.style.left=g.left+'px';
+    overlay.style.top=g.top+'px';
+
+    overlay.width=Math.max(1,Math.round(g.width));
+    overlay.height=Math.max(1,Math.round(g.height));
+
+    var c=overlay.getContext('2d');
+    c.clearRect(0,0,overlay.width,overlay.height);
+
+    var i=nextIndex();
+
+    if(i>=0) {
+      var b=proposals[i];
+
+      c.strokeStyle=COLORS.cyan;
+      c.lineWidth=2;
+      c.setLineDash([5,3]);
+
+      c.strokeRect(
+        b.x*g.sx,
+        b.y*g.sy,
+        b.w*g.sx,
+        b.h*g.sy
+      );
+    }
+  }
+
+  raf=requestAnimationFrame(loop);
+}
+
+/* ============================================================
+   USER INTERFACE
+   ============================================================ */
+
+function render() {
+  if(countEl) {
+    countEl.textContent=
+      'Scan: '+(scanRegion?'selected area':'full image')+
+      ' | Candidates: '+proposals.length+
+      ' | Done: '+countDone()+
+      ' | Left: '+(proposals.length-countDone())+
+      ' | Corrections: '+examples.length+
+      ' | Groups: '+groups.length+
+      ' | AI: '+(cocoReady?'ON':'-')+
+      ' | OCR: '+(ocrReady?'ON':'-');
+  }
+}
+
+function removeSelector() {
+  if(selector)selector.remove();
+  selector=null;
+  selectionRect=null;
+  selectingRegion=false;
+}
+
+function beginAreaSelection() {
+  var g=geometry();
+  if(!g) {
+    status('Cannot select an area: image geometry unavailable.',true);
+    return;
+  }
+
+  removeSelector();
+  selectingRegion=true;
+
+  selector=el('div',
+    'position:fixed;left:'+g.left+'px;top:'+g.top+'px;'+
+    'width:'+g.width+'px;height:'+g.height+'px;'+
+    'z-index:2147483002;cursor:crosshair;touch-action:none;'+
+    'background:rgba(30,190,255,.035);border:1px dashed #4dd6ff;'+
+    'box-sizing:border-box;'
+  );
+
+  selectionRect=el('div',
+    'position:absolute;display:none;border:2px solid #4dd6ff;'+
+    'background:rgba(77,214,255,.16);box-sizing:border-box;'+
+    'pointer-events:none;'
+  );
+  selector.appendChild(selectionRect);
+  document.body.appendChild(selector);
+
+  var start=null,dragging=false;
+
+  function localPoint(e) {
+    var r=selector.getBoundingClientRect();
+    return {
+      x:clamp(e.clientX-r.left,0,r.width),
+      y:clamp(e.clientY-r.top,0,r.height)
+    };
+  }
+
+  function update(e) {
+    if(!dragging||!start)return;
+    var q=localPoint(e);
+    var left=Math.min(start.x,q.x);
+    var top=Math.min(start.y,q.y);
+    var width=Math.abs(q.x-start.x);
+    var height=Math.abs(q.y-start.y);
+    selectionRect.style.display='block';
+    selectionRect.style.left=left+'px';
+    selectionRect.style.top=top+'px';
+    selectionRect.style.width=width+'px';
+    selectionRect.style.height=height+'px';
+  }
+
+  selector.addEventListener('pointerdown',function(e) {
+    if(e.button!==undefined&&e.button!==0)return;
+    e.preventDefault();
+    start=localPoint(e);
+    dragging=true;
+    try{selector.setPointerCapture(e.pointerId);}catch(err){}
+    update(e);
+  });
+
+  selector.addEventListener('pointermove',function(e) {
+    if(!dragging)return;
+    e.preventDefault();
+    update(e);
+  });
+
+  selector.addEventListener('pointerup',function(e) {
+    if(!dragging)return;
+    e.preventDefault();
+    update(e);
+    var q=localPoint(e);
+    var left=Math.min(start.x,q.x);
+    var top=Math.min(start.y,q.y);
+    var width=Math.abs(q.x-start.x);
+    var height=Math.abs(q.y-start.y);
+
+    if(width<8||height<8) {
+      removeSelector();
+      status('Area too small. Press AREA and drag a larger rectangle.',true);
+      return;
+    }
+
+    var sx=g.w/g.width;
+    var sy=g.h/g.height;
+    var currentData=getImageData();
+    var imageKey=currentData
+      ?imageSignature(currentData.data,currentData.w,currentData.h)
+      :'';
+    scanRegion={
+      x:left*sx,y:top*sy,w:width*sx,h:height*sy,
+      imageKey:imageKey
+    };
+
+    removeSelector();
+    status('Scan area selected. SCAN will inspect only that rectangle. Press FULL to scan the whole image.');
+    render();
+  });
+
+  selector.addEventListener('pointercancel',function() {
+    removeSelector();
+    status('Area selection cancelled.');
+  });
+
+  status('Drag across the image to select the area to scan.');
+}
+
+function clearAreaSelection() {
+  scanRegion=null;
+  removeSelector();
+  status('Full-image scanning restored.');
+  render();
+}
+
+function buildUI() {
+  var old=document.getElementById(PANEL_ID);
+  if(old)old.remove();
+
+  panel=el(
+    'div',
+    'position:fixed;right:12px;bottom:12px;z-index:2147483000;'+
+    'background:'+COLORS.surface+';color:'+COLORS.text+';'+
+    'border:1px solid #344055;border-radius:12px;padding:7px;'+
+    'font:11px Arial;box-shadow:0 5px 20px #0009;max-width:95vw;'
+  );
+
+  panel.id=PANEL_ID;
+
+  var head=el(
+    'div',
+    'font-weight:bold;color:'+COLORS.cyan+';margin-bottom:6px;',
+    'TAGLY VISION 1.2'
+  );
+
+  panel.appendChild(head);
+
+  var row=el(
+    'div',
+    'display:flex;gap:4px;flex-wrap:wrap;'
+  );
+
+  function button(label,fn) {
+    var b=el(
+      'button',
+      'background:#263247;color:#fff;border:0;border-radius:6px;'+
+      'padding:6px 8px;font-size:10px;font-weight:bold;',
+      label
+    );
+
+    b.addEventListener('click',fn);
+    row.appendChild(b);
+  }
+
+  button('OFF',function(){setEnabled(false);});
+  button('AREA',beginAreaSelection);
+  button('FULL',clearAreaSelection);
+  button('SCAN',scan);
+  button('NEXT',drawNext);
+  button('ARM',arm);
+  button('CAP',capture);
+  button('LEARN',learn);
+  button('EXP',exportData);
+
+  button('AI',function() {
+    toggleEngine('useCOCO');
+  });
+
+  button('OCR',function() {
+    toggleEngine('useOCR');
+  });
+
+  button('SHAPE',function() {
+    toggleEngine('useShapes');
+  });
+
+  button('{}',function() {
+    var s=JSON.stringify(recon(),null,2);
+
+    if(navigator.clipboard&&navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(s).then(function() {
+        status('Diagnostics copied.');
+      }).catch(function(){fallbackCopy(s);});
+    } else {
+      fallbackCopy(s);
+    }
+  });
+
+  function fallbackCopy(s) {
+    var t=el('textarea');
+    t.value=s;
+    document.body.appendChild(t);
+    t.select();
+    document.execCommand('copy');
+    t.remove();
+    status('Diagnostics copied.');
+  }
+
+  button('RESET',function() {
+    proposals=[];
+    completedBoxes=markerSnapshot();
+    knownMarkerKeys={};
+
+    completedBoxes.forEach(rememberMarker);
+
+    if(overlay) {
+      overlay.remove();
+      overlay=null;
+    }
+
+    status('Proposal queue cleared. Tagly boxes preserved.');
+    render();
+  });
+
+  panel.appendChild(row);
+
+  statusEl=el(
+    'div',
+    'margin-top:6px;max-width:320px;',
+    'Ready.'
+  );
+
+  panel.appendChild(statusEl);
+
+  countEl=el(
+    'div',
+    'color:'+COLORS.muted+';margin-top:4px;',
+    ''
+  );
+
+  panel.appendChild(countEl);
+
+  dotEl=el(
+    'span',
+    'display:inline-block;width:7px;height:7px;'+
+    'border-radius:50%;background:'+COLORS.cyan+';margin-right:5px;'
+  );
+
+  head.insertBefore(dotEl,head.firstChild);
+  document.body.appendChild(panel);
+
+  if(!launcher) {
+    launcher=el(
+      'button',
+      'position:fixed;right:12px;bottom:12px;z-index:2147483001;'+
+      'display:none;background:#111621;color:#4dd6ff;'+
+      'border:1px solid #344055;border-radius:9px;padding:8px 11px;'+
+      'font:bold 11px Arial;box-shadow:0 4px 14px #0009;',
+      'TAGLY ON'
+    );
+    launcher.addEventListener('click',function(){setEnabled(true);});
+    document.body.appendChild(launcher);
+  }
+}
+
+function setEnabled(on) {
+  engineEnabled=!!on;
+  if(panel)panel.style.display=engineEnabled?'block':'none';
+  if(launcher)launcher.style.display=engineEnabled?'none':'block';
+
+  if(!engineEnabled) {
+    if(raf)cancelAnimationFrame(raf);
+    raf=null;
+    if(overlay)overlay.style.display='none';
+    return false;
+  }
+
+  if(overlay) {
+    overlay.style.display='block';
+    if(!raf)loop();
+  }
+  status('Assistant ON. Saved corrections and learning are preserved.');
+  render();
+  return true;
+}
+
+/* ============================================================
+   CLEANUP / PUBLIC API
+   ============================================================ */
+
+function destroy() {
+  if(raf)cancelAnimationFrame(raf);
+  if(overlay)overlay.remove();
+  if(panel)panel.remove();
+  if(launcher)launcher.remove();
+  removeSelector();
+
+  delete window.TaglyVision;
+}
+
+if(!document.body) {
+  console.warn('Run after page load.');
+  return;
+}
+
+load();
+findArea();
+buildUI();
+
+window.TaglyVision={
+  version:VERSION,
+  scan:scan,
+  drawNext:drawNext,
+  arm:arm,
+  capture:capture,
+  learn:learn,
+  exportData:exportData,
+  recon:recon,
+  destroy:destroy,
+  setEnabled:setEnabled,
+  show:function(){setEnabled(true);},
+  hide:function(){setEnabled(false);},
+  selectArea:beginAreaSelection,
+  clearArea:clearAreaSelection,
+
+  settings:settings,
+  engineStatus:engineStatus,
+
+  reset:function() {
+    proposals=[];
+    completedBoxes=markerSnapshot();
+    knownMarkerKeys={};
+    completedBoxes.forEach(rememberMarker);
+    render();
+  },
+
+  getCandidates:function() {
+    return proposals.map(function(p) {
+      return Object.assign({},p);
+    });
+  },
+
+  _iou:iou,
+  _coverage:coverage,
+  _detect:classicalDetect
+};
+
+status(
+  'Ready. Text defaults to individual character boxes; explicit word tasks use word boxes. '+
+  'First AI scan downloads free model files.'
+);
+
+render();
+
+console.log('[Tagly Vision '+VERSION+'] Ready. Text, letters and numbers use character OCR; explicit word tasks use word boxes.');
+
+})();
